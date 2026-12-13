@@ -3,6 +3,8 @@ from pathlib import Path
 from flask import Flask, request, jsonify, send_from_directory, render_template_string
 from faster_whisper import WhisperModel
 from concurrent.futures import ThreadPoolExecutor
+import yt_dlp
+from urllib.parse import urlparse, parse_qs
 app=Flask(__name__)
 root=Path(os.environ.get('DATA_DIR','/tmp/clipai')); root.mkdir(parents=True,exist_ok=True)
 jobs={}; pool=ThreadPoolExecutor(max_workers=1)
@@ -49,16 +51,193 @@ def process(j,src,formats,subs,count):
   state.update(status='Complete',progress=100,files=files+['all_clips.zip'])
  except Exception as e: state.update(status='Failed: '+str(e)[:300],progress=100)
  finally: src.unlink(missing_ok=True)
+  def validate_youtube_url(url):
+    try:
+        parsed = urlparse(url.strip())
+
+        if parsed.scheme not in ('http', 'https'):
+            return None
+
+        host = parsed.hostname
+
+        if host == 'youtu.be':
+            video_id = parsed.path.strip('/').split('/')[0]
+
+        elif host in (
+            'youtube.com',
+            'www.youtube.com',
+            'm.youtube.com'
+        ):
+            video_id = parse_qs(parsed.query).get(
+                'v', ['']
+            )[0]
+
+            if not video_id:
+                parts = parsed.path.strip('/').split('/')
+
+                if len(parts) >= 2 and parts[0] in (
+                    'shorts', 'live', 'embed'
+                ):
+                    video_id = parts[1]
+
+        else:
+            return None
+
+        if not re.fullmatch(r'[A-Za-z0-9_-]{11}', video_id):
+            return None
+
+        return f'https://www.youtube.com/watch?v={video_id}'
+
+    except Exception:
+        return None
+
+
+def download_youtube_video(url, folder):
+
+    options = {
+        'format': (
+            'bestvideo[height<=1080]+bestaudio/'
+            'best[height<=1080]'
+        ),
+        'outtmpl': str(folder / 'source.%(ext)s'),
+        'merge_output_format': 'mp4',
+        'noplaylist': True,
+        'quiet': True,
+        'socket_timeout': 30,
+        'retries': 3,
+        'js_runtimes': {'deno': {}},
+    }
+
+    with yt_dlp.YoutubeDL(options) as downloader:
+
+        info = downloader.extract_info(
+            url,
+            download=False
+        )
+
+        if info.get('is_live'):
+            raise ValueError(
+                'Active livestreams are not supported.'
+            )
+
+        downloader.download([url])
+
+    for extension in ('mp4', 'webm', 'mkv', 'mov'):
+        source = folder / f'source.{extension}'
+
+        if source.exists():
+            return source
+
+    raise RuntimeError('Source video could not be retrieved.')
+
+
+def process_youtube_job(
+    job_id,
+    url,
+    formats,
+    subs,
+    count
+):
+    folder = root / job_id
+
+    try:
+        jobs[job_id].update(
+            status='Retrieving YouTube video',
+            progress=5
+        )
+
+        source = download_youtube_video(url, folder)
+
+        jobs[job_id].update(
+            status='Video retrieved. Starting AI analysis',
+            progress=10
+        )
+
+        process(
+            job_id,
+            source,
+            formats,
+            subs,
+            count
+        )
+
+    except Exception as error:
+        app.logger.exception('YouTube processing failed')
+
+        jobs[job_id].update(
+            status='Failed: ' + str(error)[:500],
+            progress=100
+        )
 @app.get('/')
 def index():return render_template_string(Path(__file__).with_name('index.html').read_text())
 @app.post('/jobs')
 def create():
- f=request.files.get('video'); formats=request.form.getlist('format'); subs=request.form.getlist('subs')
- if not f or not formats or not subs or not set(formats)<= {'9:16','16:8','16:9'} or not set(subs)<= {'captions','clean'}:return jsonify(error='Choose a source video and output settings'),400
- try: count=max(1,min(50,int(request.form.get('count',5))))
- except ValueError:return jsonify(error='Invalid count'),400
- if sum(x['progress']<100 for x in jobs.values())>=3:return jsonify(error='Queue full; try later'),429
- j=uuid.uuid4().hex; d=root/j; d.mkdir(); src=d/'source.video'; f.save(src); jobs[j]={'status':'Queued','progress':0,'files':[]}; pool.submit(process,j,src,formats,subs,count);return jsonify(id=j)
+
+    url = validate_youtube_url(
+        request.form.get('youtube_url', '')
+    )
+
+    formats = request.form.getlist('format')
+    subs = request.form.getlist('subs')
+
+    if not url:
+        return jsonify(
+            error='Enter a valid YouTube link'
+        ), 400
+
+    if request.form.get('authorized') != 'yes':
+        return jsonify(
+            error='Confirm you have permission to process the video'
+        ), 400
+
+    if not formats or not subs:
+        return jsonify(
+            error='Select video format and subtitle options'
+        ), 400
+
+    if not set(formats) <= {'9:16', '16:8', '16:9'}:
+        return jsonify(error='Invalid format'), 400
+
+    if not set(subs) <= {'captions', 'clean'}:
+        return jsonify(error='Invalid subtitle option'), 400
+
+    try:
+        count = max(
+            1,
+            min(50, int(request.form.get('count', 5)))
+        )
+
+    except ValueError:
+        return jsonify(error='Invalid clip count'), 400
+
+    if sum(
+        x['progress'] < 100 for x in jobs.values()
+    ) >= 3:
+        return jsonify(
+            error='Server busy. Please try again later.'
+        ), 429
+
+    job_id = uuid.uuid4().hex
+
+    folder = root / job_id
+    folder.mkdir()
+
+    jobs[job_id] = {
+        'status': 'Queued',
+        'progress': 0,
+        'files': []
+    }
+
+    pool.submit(
+        process_youtube_job,
+        job_id,
+        url,
+        formats,
+        subs,
+        count
+    )
+
+    return jsonify(id=job_id)
 @app.get('/jobs/<j>')
 def status(j):return jsonify(jobs.get(j,{'status':'Job not found or server restarted','progress':100,'files':[]}))
 @app.get('/download/<j>/<name>')
