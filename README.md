@@ -1,1 +1,3 @@
-# clipai-studio
+# ClipAI Studio
+Upload these files to a GitHub repository root. In Render create a Docker Web Service from that repository. Choose at least 2 GB RAM (more for long videos); confirm current pricing. No API key required. Whisper downloads its model on first use. Paste a YouTube URL for preview and upload an authorized source file. Select formats and subtitle versions, then generate.
+Prototype: transcript heuristic, not semantic LLM; padded framing, no face tracking. Single worker with in-memory queue; restart loses job metadata. Temporary output files are not automatically cleaned. No authentication; restrict access to trusted testers before use. Long uploads can hit hosting request limits; disk, RAM and CPU limit duration. No arbitrary YouTube downloads. Not production ready. For local testing use Docker build -t clipai . then docker run --rm -p 10000:10000 clipai.
